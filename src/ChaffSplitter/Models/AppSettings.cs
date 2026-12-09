@@ -59,6 +59,12 @@ public class AppSettings
     public string DiscordRedirectUri { get; set; } = "http://127.0.0.1/callback";
     public string DiscordClientSecret { get; set; } = string.Empty;
 
+    // Corsair Xeneon Edge Local Companion Bridge (127.0.0.1:7845)
+    public bool EnableXeneonBridge { get; set; } = true;
+    public int XeneonBridgePort { get; set; } = 7845;
+    public string LastXeneonTextGuildId { get; set; } = string.Empty;
+    public string LastXeneonTextChannelId { get; set; } = string.Empty;
+
     // Overlay Window Geometry & Behavior
     public double OverlayLeft { get; set; } = 40;
     public double OverlayTop { get; set; } = 120;

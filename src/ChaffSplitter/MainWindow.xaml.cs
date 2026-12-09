@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private readonly SquadRosterService _squadRoster = new();
     private readonly DiscordIpcSpeakerService _discordIpc = new();
     private readonly SrsTelemetryService _srsTelemetry = new();
+    private readonly XeneonBridgeService _xeneonBridge;
     private readonly WhisperService _whisperService;
     private readonly GlobalHotkeyManager _hotkeyManager = new();
 
@@ -70,6 +71,7 @@ public partial class MainWindow : Window
     {
         _isLoadingUi = true;
         _whisperService = new WhisperService(_squadRoster, _discordIpc, _srsTelemetry);
+        _xeneonBridge = new XeneonBridgeService(_discordIpc, _settingsService);
 
         InitializeComponent();
 
@@ -81,6 +83,11 @@ public partial class MainWindow : Window
         {
             var cur = _settingsService.Current;
             return (cur.DiscordClientId, cur.DiscordRedirectUri, cur.DiscordClientSecret);
+        };
+        _discordIpc.InitialTextChannelProvider = () =>
+        {
+            var cur = _settingsService.Current;
+            return (cur.LastXeneonTextGuildId, cur.LastXeneonTextChannelId);
         };
 
         _primaryPipeline = new AudioPipelineChannel(CommChannelKind.PrimarySrs, _whisperService.QueueWriter)
@@ -106,6 +113,7 @@ public partial class MainWindow : Window
     {
         _whisperService.ModelStatusChanged += (status, pct) =>
         {
+            _xeneonBridge.UpdateWhisperModelStatus(status, _whisperService.IsModelReady, _whisperService.IsUsingGpu);
             Dispatcher.BeginInvoke(() =>
             {
                 EngineFooterStatus.Text = status;
@@ -193,7 +201,10 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(() => PrimaryStatusText.Text = status);
 
         _secondaryPipeline.StatusChanged += status =>
+        {
+            _xeneonBridge.UpdateDiscordCaptureStatus(_secondaryPipeline.IsRunning, status);
             Dispatcher.BeginInvoke(() => SecondaryStatusText.Text = status);
+        };
 
         _primaryPipeline.LevelUpdated += (norm, db, speech) =>
         {
@@ -216,8 +227,9 @@ public partial class MainWindow : Window
             });
         };
 
-        _secondaryPipeline.LevelUpdated += (norm, db, _) =>
+        _secondaryPipeline.LevelUpdated += (norm, db, speech) =>
         {
+            _xeneonBridge.UpdateDiscordAudioLevel(norm, db, speech);
             if (!_isMainUiVisible)
                 return;
 
@@ -225,6 +237,52 @@ public partial class MainWindow : Window
             {
                 SecondaryVuBar.Value = norm;
                 SecondaryDbText.Text = $"{db:F1} dB";
+            });
+        };
+
+        _xeneonBridge.StatusChanged += (status, clients) =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (XeneonBridgeStatusText != null)
+                {
+                    XeneonBridgeStatusText.Text = status;
+                    XeneonBridgeStatusText.Foreground = clients > 0 ? ConnectedBrush : UnlockedHudBrush;
+                }
+            });
+        };
+
+        _xeneonBridge.SetDiscordTranscriptionHandler = async enabled =>
+        {
+            await Dispatcher.InvokeAsync(async () => await SetDiscordTranscriptionEnabledAsync(enabled)).Task.Unwrap();
+        };
+
+        _xeneonBridge.TriggerDiscordConnectHandler = async forceReauth =>
+        {
+            var cur = _settingsService.Current;
+            if (string.IsNullOrWhiteSpace(cur.DiscordClientId))
+                return false;
+            return await _discordIpc.ConnectInteractiveAsync(
+                cur.DiscordClientId,
+                cur.DiscordRedirectUri,
+                cur.DiscordClientSecret,
+                forceReauth: forceReauth).ConfigureAwait(false);
+        };
+
+        _xeneonBridge.PersistSelectedTextChannelHandler = (guildId, channelId) =>
+        {
+            var cur = _settingsService.Current;
+            cur.LastXeneonTextGuildId = guildId ?? string.Empty;
+            cur.LastXeneonTextChannelId = channelId ?? string.Empty;
+            _settingsService.Save();
+        };
+
+        _xeneonBridge.ClearTranscriptsHandler = () =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _overlayWindow?.ClearMessages();
+                _secondaryOverlayWindow?.ClearMessages();
             });
         };
     }
@@ -258,6 +316,10 @@ public partial class MainWindow : Window
         _srsTelemetry.IsEnabled = s.EnableSrsNativeTelemetry;
         _srsTelemetry.Start();
         _discordIpc.StartBackgroundSupervisor();
+        if (s.EnableXeneonBridge)
+        {
+            _xeneonBridge.Start(s.XeneonBridgePort);
+        }
         _whisperService.StartWorker();
         _ = Task.Run(() => _whisperService.EnsureModelLoadedAsync(s.ModelTier, s.UseGpuAcceleration, s.TacticalVocabularyPrompt));
 
@@ -636,12 +698,14 @@ public partial class MainWindow : Window
     {
         _overlayWindow?.AppendOrUpdateMessage(msg);
         _secondaryOverlayWindow?.AppendOrUpdateMessage(msg);
+        _xeneonBridge.PublishCommMessage(msg);
     }
 
     private void ClearAllOverlayFeeds()
     {
         _overlayWindow?.ClearMessages();
         _secondaryOverlayWindow?.ClearMessages();
+        _xeneonBridge.ClearTranscripts();
     }
 
     private void SyncAllOverlaysAppearance(AppSettings s)
@@ -923,6 +987,8 @@ public partial class MainWindow : Window
             _secondaryPipeline.Stop();
             SecondaryStatusText.Text = "Stereo mixer active · HUD transcription optional";
         }
+
+        _xeneonBridge.UpdateDiscordCaptureStatus(_secondaryPipeline.IsRunning, SecondaryStatusText.Text);
     }
 
     private void PrimaryCup_Changed(object sender, RoutedEventArgs e)
@@ -1358,6 +1424,41 @@ public partial class MainWindow : Window
     private void DisconnectDiscordIpcBtn_Click(object sender, RoutedEventArgs e) =>
         _discordIpc.Disconnect(clearSavedToken: false);
 
+    private async void ReauthDiscordScopesBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var s = _settingsService.Current;
+        s.DiscordClientId = DiscordClientIdInput.Text.Trim();
+        s.DiscordRedirectUri = string.IsNullOrWhiteSpace(DiscordRedirectUriInput.Text)
+            ? "http://127.0.0.1/callback"
+            : DiscordRedirectUriInput.Text.Trim();
+        s.DiscordClientSecret = DiscordClientSecretInput.Text.Trim();
+        _settingsService.Save();
+
+        if (string.IsNullOrWhiteSpace(s.DiscordClientId))
+        {
+            IpcSetupPanel.Visibility = Visibility.Visible;
+            DiscordClientIdInput.Focus();
+            DiscordIpcStatusText.Text = "Paste your Discord Application Client ID below first, then click Refresh Scopes.";
+            return;
+        }
+
+        ReauthDiscordScopesBtn.IsEnabled = false;
+        ConnectDiscordIpcBtn.IsEnabled = false;
+        try
+        {
+            await _discordIpc.ConnectInteractiveAsync(
+                s.DiscordClientId,
+                s.DiscordRedirectUri,
+                s.DiscordClientSecret,
+                forceReauth: true);
+        }
+        finally
+        {
+            ReauthDiscordScopesBtn.IsEnabled = true;
+            ConnectDiscordIpcBtn.IsEnabled = true;
+        }
+    }
+
     private void OpenDiscordDevPortalBtn_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -1466,6 +1567,7 @@ public partial class MainWindow : Window
             try { _panService.RestoreAllTouchedSessions(); } catch { }
         }
 
+        try { _xeneonBridge.Dispose(); } catch { }
         try { _discordIpc.Dispose(); } catch { }
         try { _srsTelemetry.Dispose(); } catch { }
 
