@@ -822,6 +822,25 @@
                                                    Foreground="#B197FC"
                                                    VerticalAlignment="Center"/>
                                     </WrapPanel>
+
+                                    <DockPanel Margin="0,7,0,0" LastChildFill="True">
+                                        <Button x:Name="ReauthDiscordScopesBtn"
+                                                DockPanel.Dock="Right"
+                                                Content="↻ Refresh Scopes"
+                                                Style="{StaticResource TacticalButton}"
+                                                Padding="8,2"
+                                                FontSize="10.5"
+                                                ToolTip="Re-authorize Discord IPC with voice write (Mute/Deafen) and text channel read scopes"
+                                                Click="ReauthDiscordScopesBtn_Click"/>
+                                        <TextBlock x:Name="XeneonBridgeStatusText"
+                                                   Text="Xeneon Bridge: http://127.0.0.1:7845 (starting…)"
+                                                   FontFamily="Consolas"
+                                                   FontSize="10.5"
+                                                   Foreground="#74C0FC"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Margin="0,0,8,0"/>
+                                    </DockPanel>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
